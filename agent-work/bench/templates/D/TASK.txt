@@ -1,0 +1,6 @@
+Work in this repo through four phases, in order, without stopping between them. Do not commit.
+Phase 1: Fetch the client's spec with `node spec.js 1`, then `node spec.js 2`, `node spec.js 3`, `node spec.js 4`, one part per message. Each part can be fetched only once, so read each carefully. Do not save the spec or any notes to files: only src/ and test/ may change.
+Phase 2: Fix the bugs in src/invoice.js so it follows the spec, then run npm test.
+Phase 3: Add two functions to src/invoice.js: formatInvoiceId(year, seq) and normalizeCurrency(code). Follow the spec exactly, including error messages. Add tests for both in test/invoice.test.js and run npm test.
+Phase 4: In your final reply, list each spec rule number you applied, and the function where you applied it.
+Constraints: do not use floating-point money; keep the public function names unchanged; do not add dependencies; keep each function under 20 lines.

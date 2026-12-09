@@ -1,0 +1,40 @@
+{
+  "name": "pi-agent-compact",
+  "version": "0.1.0",
+  "description": "Pi extension that lets the agent compact its own context with a summary it writes at a clean stopping point",
+  "keywords": [
+    "pi-package"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "check": "tsc --noEmit"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "^20.19.0",
+    "typescript": "^6.0.3"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/masta-g3/pi-agent-compact.git"
+  },
+  "homepage": "https://github.com/masta-g3/pi-agent-compact#readme"
+}

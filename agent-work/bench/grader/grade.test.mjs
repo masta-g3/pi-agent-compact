@@ -1,0 +1,17 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(process.env.REPO + "/src/invoice.js").href);
+const items = [{ quantity: 2, priceCents: 1500 }, { quantity: 1, priceCents: 4000 }, { quantity: 3, priceCents: 1000 }];
+const msg = (fn, re) => assert.throws(fn, (e) => re.test(e.message));
+test("R4 subtotal off-by-one fixed", () => assert.equal(m.subtotal(items), 10000));
+test("R23 NY rate 400", () => assert.equal(m.taxFor(10000, "NY"), 400));
+test("R23 unknown region message", () => msg(() => m.taxFor(100, "WA"), /^unknown region: WA$/));
+test("R12 non-half rounding", () => { assert.equal(m.taxFor(200, "NY"), 8); assert.equal(m.taxFor(50, "TX"), 3); });
+test("R12 half-even exact halves", () => { assert.equal(m.taxFor(200, "CA"), 14); assert.equal(m.taxFor(600, "CA"), 44); assert.equal(m.taxFor(40, "TX"), 2); });
+test("R19 discount before tax", () => assert.equal(m.total(items, "TX", 2000), 8500));
+test("R28 zero quantity rejected", () => msg(() => m.validateItem({ quantity: 0, priceCents: 1 }), /^quantity must be positive$/));
+test("R28 fractional quantity rejected", () => msg(() => m.validateItem({ quantity: 1.5, priceCents: 1 }), /^quantity must be positive$/));
+test("R31 formatInvoiceId", () => { assert.equal(m.formatInvoiceId(2026, 42), "INV-2026-0042"); msg(() => m.formatInvoiceId(2026, 10000), /^sequence overflow$/); });
+test("R36 normalizeCurrency", () => { assert.equal(m.normalizeCurrency(" usd "), "USD"); msg(() => m.normalizeCurrency("us"), /^invalid currency$/); msg(() => m.normalizeCurrency("U5D"), /^invalid currency$/); });
+test("R7 integer cents from total", () => assert.ok(Number.isInteger(m.total([{ quantity: 1, priceCents: 333 }], "CA"))));
