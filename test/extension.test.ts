@@ -8,7 +8,7 @@ const prepared = { preparation: { firstKeptEntryId: "x", tokensBefore: 1, fileOp
 const call = (name: string, args: object = {}) => ({ type: "toolCall", id: name, name, arguments: args });
 const assistant = (...content: object[]) => ({ role: "assistant", content });
 
-function harness(tokens: () => number | null) {
+function harness(tokens: () => number | null, mode = "tui") {
   const handlers = new Map<string, Function>();
   const tools = new Map<string, any>();
   const sent: unknown[] = [];
@@ -23,6 +23,7 @@ function harness(tokens: () => number | null) {
     cwd: "/tmp",
     model: { provider: "test", id: "model" },
     isProjectTrusted: () => false,
+    mode,
     hasUI: false,
     getContextUsage: () => ({ tokens: tokens(), contextWindow: 1_000_000, percent: null }),
     compact: (options: any) => compactions.push(options),
@@ -124,4 +125,18 @@ test("a failed compaction tells the agent to continue", async () => {
   emit("agent_settled", { aborted: false });
   compactions[0].onError(new Error("Nothing to compact"));
   assert.match((sent[0] as any).content, /Compaction failed: Nothing to compact/);
+});
+
+// In `pi -p` a self-compaction is cancelled and the run exits with nothing done; Pi's own threshold compaction still works there.
+test("print mode leaves compaction to Pi: no notice, and a compact call only says to continue", async () => {
+  const { tools, sent, compactions, emit } = harness(() => 750_000, "print");
+  assert.equal(emit("turn_end", { message: assistant() }), undefined);
+  const result = await tools.get("compact").execute("id", { summary: "s" }, undefined, undefined, { mode: "print" });
+  assert.equal(result.terminate, undefined);
+  assert.match(result.content[0].text, /continue/i);
+  emit("turn_end", { message: assistant(call("compact")) });
+  emit("agent_settled", { aborted: false });
+  assert.equal(emit("session_before_compact", prepared), undefined);
+  assert.equal(compactions.length, 0);
+  assert.equal(sent.length, 0);
 });

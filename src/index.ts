@@ -121,7 +121,11 @@ export default function register(pi: ExtensionAPI): void {
     parameters: Type.Object({
       summary: Type.String({ minLength: 1, description: "Context checkpoint in the format from the tool description." }),
     }),
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      // `pi -p` cancels an extension-started compaction and exits; Pi's own threshold compaction handles long print runs.
+      if (ctx?.mode === "print") {
+        return { content: [{ type: "text", text: "Not needed in print mode: Pi compacts automatically. Continue the task." }], details: undefined };
+      }
       pending = params.summary;
       return {
         content: [{ type: "text", text: "Compaction queued. It runs when this turn ends, if compact was the only tool call." }],
@@ -134,6 +138,7 @@ export default function register(pi: ExtensionAPI): void {
   pi.on("turn_end", (event, ctx) => {
     // A summary is only current when `compact` was the turn's sole call.
     if (pending !== undefined && !callsCompactAlone(event.message)) pending = undefined;
+    if (ctx.mode === "print") return;
     const tokens = ctx.getContextUsage()?.tokens;
     const limit = limitFor(ctx);
     if (tokens == null || limit === undefined) return;
