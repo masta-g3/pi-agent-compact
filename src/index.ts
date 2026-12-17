@@ -1,12 +1,14 @@
-import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { findCutPoint, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { mergeFileOps } from "./file-ops.ts";
+import { compactFileAppendix, fileSummary } from "./file-summary.ts";
 
 /** Fraction of Pi's auto-compaction point where the agent is asked to compact itself. */
 export const SOFT_RATIO = 0.75;
 
 // Same sections as Pi's compaction prompt, so Pi's own update prompt can merge into it later.
-export const SUMMARY_FORMAT = `Write the summary for yourself: older context is replaced by it, and no recent messages are kept.
+export const SUMMARY_FORMAT = `Write the summary for yourself: it replaces older context. Only a short recent history may remain, so make the summary self-contained.
 Use this EXACT format:
 
 ## Goal
@@ -25,7 +27,7 @@ Rules:
 - Keep exact file paths, function names, commands, and error messages.
 - Point to the active plan file instead of restating it.`;
 
-type FileLists = { read: Set<string>; modified: Set<string> };
+type FileLists = SessionBeforeCompactEvent["preparation"]["fileOps"];
 
 /** Pi's auto-compaction point: context window minus the resolved reserve for this model. */
 export function softLimit(contextWindow: number, reserveTokens: number): number {
@@ -47,39 +49,33 @@ function addToolCallPaths(message: unknown, files: FileLists): void {
     const path = block?.type === "toolCall" ? block.arguments?.path : undefined;
     if (typeof path !== "string") continue;
     if (block.name === "read") files.read.add(path);
-    if (block.name === "write" || block.name === "edit") files.modified.add(path);
+    if (block.name === "write") files.written.add(path);
+    if (block.name === "edit") files.edited.add(path);
   }
 }
 
-/**
- * Builds the compaction from the agent's summary. Nothing is kept verbatim, so file lists
- * also cover the tail Pi would have kept, and the latest earlier compaction's lists are carried.
- */
+/** Keep a short history within Pi's prepared range, but record files from the entire range. */
 export function agentCompaction(event: SessionBeforeCompactEvent, summary: string) {
   const { preparation, branchEntries } = event;
   const files: FileLists = {
     read: new Set(preparation.fileOps.read),
-    modified: new Set([...preparation.fileOps.written, ...preparation.fileOps.edited]),
+    written: new Set(preparation.fileOps.written),
+    edited: new Set(preparation.fileOps.edited),
   };
   const kept = branchEntries.findIndex((entry) => entry.id === preparation.firstKeptEntryId);
+  const budget = Math.min(8_000, preparation.settings.keepRecentTokens);
+  const cut = kept >= 0 && budget > 0 ? findCutPoint(branchEntries, kept, branchEntries.length, budget) : undefined;
   for (const entry of kept < 0 ? [] : branchEntries.slice(kept)) {
     if (entry.type === "message") addToolCallPaths(entry.message, files);
   }
-  const previous = branchEntries.findLast((entry) => entry.type === "compaction");
-  const details = previous?.type === "compaction" ? (previous.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined) : undefined;
-  if (Array.isArray(details?.readFiles)) for (const path of details.readFiles) files.read.add(path);
-  if (Array.isArray(details?.modifiedFiles)) for (const path of details.modifiedFiles) files.modified.add(path);
-
-  const modifiedFiles = [...files.modified].sort();
-  const readFiles = [...files.read].filter((path) => !files.modified.has(path)).sort();
-  const sections = [
-    readFiles.length ? `<read-files>\n${readFiles.join("\n")}\n</read-files>` : "",
-    modifiedFiles.length ? `<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>` : "",
-  ].filter(Boolean);
+  const { read, written, edited } = mergeFileOps(files, branchEntries);
+  const modifiedFiles = [...written, ...edited].sort();
+  const readFiles = [...read].sort();
+  // Replace copied appendices with one current report; retain the full lists in details.
+  const prose = summary.replace(/<(read-files|modified-files|files-summary)>[\s\S]*?<\/\1>/g, "").trim();
   return {
-    // The agent may copy an earlier summary's file lists; this extension writes the current ones.
-    summary: [summary.replace(/<(read|modified)-files>[\s\S]*?<\/\1-files>/g, "").trim(), ...sections].join("\n\n"),
-    firstKeptEntryId: null as unknown as string, // null keeps no earlier entries
+    summary: [prose, fileSummary(readFiles, modifiedFiles)].filter(Boolean).join("\n\n"),
+    firstKeptEntryId: cut ? branchEntries[cut.firstKeptEntryIndex].id : null as unknown as string,
     tokensBefore: preparation.tokensBefore,
     details: { readFiles, modifiedFiles },
   };
@@ -170,10 +166,23 @@ export default function register(pi: ExtensionAPI): void {
     });
   });
 
+  // Native Pi appends paths after session_before_compact. Shorten them on the way to the model.
+  pi.on("context", ({ messages }) => {
+    const index = messages.findIndex(message => message.role === "compactionSummary");
+    const message = messages[index];
+    if (message?.role !== "compactionSummary") return;
+    const summary = compactFileAppendix(message.summary);
+    if (summary !== message.summary) return { messages: messages.with(index, { ...message, summary }) };
+  });
+
   // Any compaction, including Pi's threshold one, uses a queued agent summary.
   pi.on("session_before_compact", (event) => {
     const summary = pending;
-    if (summary === undefined) return undefined;
+    if (summary === undefined) {
+      // Pi uses this same preparation for its native summary.
+      event.preparation.fileOps = mergeFileOps(event.preparation.fileOps, event.branchEntries);
+      return undefined;
+    }
     pending = undefined;
     resume = true;
     return { compaction: agentCompaction(event, summary) };

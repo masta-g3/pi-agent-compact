@@ -5,4 +5,4 @@ node_modules/
 .env
 .env.*
 .pi/
-agent-work/bench/runs/
+benchmarks/**/runs/

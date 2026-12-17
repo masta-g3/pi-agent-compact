@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import extension, { agentCompaction, callsCompactAlone, softLimit, SUMMARY_FORMAT } from "../src/index.ts";
 
-const prepared = { preparation: { firstKeptEntryId: "x", tokensBefore: 1, fileOps: { read: new Set(), written: new Set(), edited: new Set() } }, branchEntries: [] };
+const prepared = { preparation: { firstKeptEntryId: "x", settings: { keepRecentTokens: 20000 }, tokensBefore: 1, fileOps: { read: new Set(), written: new Set(), edited: new Set() } }, branchEntries: [] };
 const call = (name: string, args: object = {}) => ({ type: "toolCall", id: name, name, arguments: args });
 const assistant = (...content: object[]) => ({ role: "assistant", content });
 
@@ -51,26 +51,97 @@ test("summary format keeps every section of Pi's compaction prompt", () => {
   assert.deepEqual(headings(SUMMARY_FORMAT), headings(prompt));
 });
 
-test("agent compaction keeps nothing verbatim and lists files from history, tail, and earlier compaction", () => {
+test("native compaction cleans file lists without taking over Pi's summary", () => {
+  const { emit } = harness(() => 1000);
+  const fileOps = {
+    read: new Set(["/a.ts", "/pi-tmux-subagents/jobs/x/turns/output.md"]),
+    written: new Set(["/b.ts", "agent-work/ticket/jobs/x/result.md"]),
+    edited: new Set(["/dir/../b.ts"]),
+  };
+  const event = {
+    preparation: { fileOps },
+    branchEntries: [
+      { type: "compaction", fromHook: true, details: { readFiles: ["/old.ts", "/dir/../b.ts"] } },
+      { type: "compaction", details: { modifiedFiles: ["/a.ts", "/pi-tmux-subagents/jobs/y/result.md"] } },
+    ],
+  };
+  assert.equal(emit("session_before_compact", event), undefined);
+  assert.deepEqual(event.preparation.fileOps, { read: new Set(["/old.ts"]), written: new Set(["/b.ts"]), edited: new Set(["/a.ts"]) });
+});
+
+test("agent compaction keeps recent tool pairs within Pi's prepared range and respects smaller budgets", () => {
+  const result = (id: string, size: number) => ({ type: "message", id, message: {
+    role: "toolResult", toolCallId: "read", toolName: "read", content: [{ type: "text", text: "x".repeat(size) }],
+  } });
+  const branchEntries = [
+    { type: "message", id: "old", message: assistant(call("read")) }, result("large", 42000),
+    { type: "message", id: "recent", message: assistant(call("read")) }, result("small", 9000),
+    { type: "message", id: "request", message: { role: "user", content: "checkpoint" } },
+    { type: "message", id: "checkpoint", message: assistant(call("compact")) },
+  ];
+  const cut = (firstKeptEntryId: string, keepRecentTokens: number) => agentCompaction({
+    branchEntries, preparation: { ...prepared.preparation, firstKeptEntryId, settings: { keepRecentTokens } },
+  } as any, "Goal").firstKeptEntryId;
+  assert.equal(cut("old", 20000), "recent");
+  assert.equal(cut("recent", 1000), "request");
+  assert.equal(cut("request", 20000), "request");
+  assert.equal(cut("recent", 0), null);
+  assert.equal(cut("missing", 20000), null);
+});
+
+test("agent compaction lists files from history, retained messages, and earlier compaction", () => {
   const event = {
     preparation: {
       firstKeptEntryId: "tail",
+      settings: { keepRecentTokens: 20000 },
       tokensBefore: 310_000,
       fileOps: { read: new Set(["/a.ts", "/b.ts"]), written: new Set<string>(), edited: new Set(["/b.ts"]) },
     },
     branchEntries: [
       { type: "compaction", id: "old", details: { readFiles: ["/old.ts"], modifiedFiles: ["/older.ts"] } },
-      { type: "message", id: "tail", message: assistant(call("read", { path: "/c.ts" }), call("write", { path: "/d.ts" })) },
+      { type: "compaction", id: "recent", details: { readFiles: ["/pi-tmux-subagents/jobs/x/result.md", "/dir/../d.ts"] } },
+      { type: "message", id: "tail", message: assistant(call("read", { path: "/c.ts" }), call("write", { path: "/d.ts" }),
+        call("edit", { path: "agent-work/ticket/jobs/x/turns/1.md" }), call("read", { path: "/pi-tmux-subagents/jobs/y/result.md" })) },
     ],
   } as any;
   const result = agentCompaction(event, "## Goal\nShip it\n\n<read-files>\n/stale.ts\n</read-files>\n");
-  assert.equal(result.firstKeptEntryId, null);
+  assert.equal(result.firstKeptEntryId, "tail");
   assert.equal(result.tokensBefore, 310_000);
   assert.deepEqual(result.details, { readFiles: ["/a.ts", "/c.ts", "/old.ts"], modifiedFiles: ["/b.ts", "/d.ts", "/older.ts"] });
-  assert.equal(
-    result.summary,
-    "## Goal\nShip it\n\n<read-files>\n/a.ts\n/c.ts\n/old.ts\n</read-files>\n\n<modified-files>\n/b.ts\n/d.ts\n/older.ts\n</modified-files>",
-  );
+  assert.match(result.summary, /^## Goal\nShip it\n\n<files-summary>/);
+  assert.match(result.summary, /Read: 3 files/);
+  assert.match(result.summary, /Modified: 3 files/);
+  assert.match(result.summary, /\/older\.ts/);
+  assert.doesNotMatch(result.summary, /stale|pi-tmux-subagents|<read-files>/);
+});
+
+test("bounds repeated agent appendices without losing the full file history", () => {
+  const paths = Array.from({ length: 800 }, (_, i) => `src/${Math.floor(i / 8)}-${'x'.repeat(80)}/${i}.ts`);
+  const event = { ...prepared, preparation: { ...prepared.preparation,
+    fileOps: { ...prepared.preparation.fileOps, edited: new Set(paths) } } } as any;
+  const first = agentCompaction(event, 'Goal');
+  const next = agentCompaction({ ...prepared, branchEntries: [{ type: 'compaction', details: first.details }] } as any, first.summary);
+  assert.equal(next.summary, first.summary);
+  assert.equal(next.details.modifiedFiles.length, 800);
+  assert.ok(next.summary.length <= 4000 + 'Goal\n\n'.length);
+  assert.match(next.summary, /Modified: 800 files/);
+  assert.match(next.summary, /— 8 files/);
+  assert.equal(next.summary.match(/\.ts`/g)?.length, 6);
+});
+
+test('shortens only native or old compaction appendices in model context', () => {
+  const { emit } = harness(() => 0);
+  const raw = 'Goal\n\n<read-files>\n/a.ts\n/pi-tmux-subagents/jobs/1/result.md\n</read-files>\n\n<modified-files>\n/b.ts\n</modified-files>';
+  const original = { role: 'compactionSummary', summary: raw };
+  const user = { role: 'user', content: raw };
+  const { messages } = emit('context', { messages: [original, user] });
+  assert.match(messages[0].summary, /^Goal\n\n<files-summary>/);
+  assert.match(messages[0].summary, /b\.ts/);
+  assert.doesNotMatch(messages[0].summary, /jobs|<modified-files>/);
+  assert.equal(messages[1], user);
+  assert.equal(original.summary, raw);
+  assert.equal(emit('context', { messages }), undefined);
+  assert.equal(emit('context', { messages: [{ ...original, summary: raw + '\nOther narrative' }] }), undefined);
 });
 
 test("notices once past the soft limit, compacts with the agent summary, then resumes", async () => {
