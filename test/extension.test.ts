@@ -1,4 +1,5 @@
 import test from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,7 @@ const prepared = { preparation: { firstKeptEntryId: "x", settings: { keepRecentT
 const call = (name: string, args: object = {}) => ({ type: "toolCall", id: name, name, arguments: args });
 const assistant = (...content: object[]) => ({ role: "assistant", content });
 
-function harness(tokens: () => number | null, mode = "tui") {
+function harness(tokens: () => number | null, mode = "tui", sessionManager: object = { getSessionFile: () => undefined }) {
   const handlers = new Map<string, Function>();
   const tools = new Map<string, any>();
   const sent: unknown[] = [];
@@ -20,6 +21,7 @@ function harness(tokens: () => number | null, mode = "tui") {
   };
   extension(pi as never);
   const ctx = {
+    sessionManager,
     cwd: "/tmp",
     model: { provider: "test", id: "model" },
     isProjectTrusted: () => false,
@@ -142,6 +144,46 @@ test('shortens only native or old compaction appendices in model context', () =>
   assert.equal(original.summary, raw);
   assert.equal(emit('context', { messages }), undefined);
   assert.equal(emit('context', { messages: [{ ...original, summary: raw + '\nOther narrative' }] }), undefined);
+});
+
+test("model context locates successive checkpoints without pointing into sibling branches", () => {
+  const msg = (id: string) => ({ type: "message", id });
+  const checkpoint = (id: string, firstKeptEntryId: string) => ({ type: "compaction", id, firstKeptEntryId });
+  const entries = [msg("a"), msg("b"), msg("c"), checkpoint("one", "c"), msg("side"), msg("d"),
+    checkpoint("two", "two"), msg("e"), msg("f"), checkpoint("three", "f"), msg("later")];
+  const { emit } = harness(() => 0, "tui", {
+    getSessionFile: () => "/logs/session.jsonl", getEntries: () => entries,
+    getBranch: () => entries.filter(entry => entry.id !== "side"),
+  });
+  const original = { role: "compactionSummary", summary: "Goal\n\n<read-files>\n/a.ts\n</read-files>" };
+  const { messages } = emit("context", { messages: [original] });
+  const text = messages[0].summary;
+  assert.match(text, /<files-summary>/);
+  assert.match(text, /\/logs\/session.jsonl/);
+  assert.match(text, /1: a\.\.b .*lines 2-3/);
+  assert.match(text, /2: c\.\.d .*lines 4,7/);
+  assert.match(text, /3: e .*lines 9\)/);
+  assert.doesNotMatch(text, /side|later|lines 4-7/);
+  assert.equal(emit("context", { messages }), undefined);
+  assert.doesNotMatch(original.summary, /session.jsonl/);
+  assert.equal(agentCompaction(prepared as any, text).summary, "Goal");
+});
+
+test("long histories keep older sources reachable in one range and omit pointers without a file", () => {
+  const session = SessionManager.inMemory();
+  const ids = Array.from({ length: 12 }, () => {
+    const id = session.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
+    session.appendCompaction("Goal", null, 100);
+    return id;
+  });
+  const { emit } = harness(() => 0, "tui", session);
+  const event = { messages: [{ role: "compactionSummary", summary: "Goal" }] };
+  assert.equal(emit("context", event), undefined);
+  session.getSessionFile = () => "/logs/session.jsonl";
+  const text = emit("context", event).messages[0].summary;
+  assert.ok(text.includes(`1-4: ${ids[0]}..${ids[3]}`));
+  assert.ok(text.includes(`5: ${ids[4]}`));
+  assert.ok(text.includes(`12: ${ids[11]}`));
 });
 
 test("notices once past the soft limit, compacts with the agent summary, then resumes", async () => {

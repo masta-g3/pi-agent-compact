@@ -32,6 +32,10 @@ The agent can call `compact` before the notice. When it does not cooperate, Pi's
 
 Agent summaries save a `<files-summary>` report of at most 4,000 characters. It shows read and modified counts, up to six example paths (modified files first), and directories containing at least eight files. The full cleaned lists stay in compaction metadata for future checkpoints.
 
+For saved sessions, the extension adds a `<source-history>` reference to the summary sent to the model. It names the current JSONL file and the active branch's summarized ranges. The last eight ranges include line hints where practical. Older ranges share one reference. Line numbers assume one header and one line per entry; use entry IDs and follow `parentId` backwards if the file has gaps or branches. These are raw history boundaries, not a guarantee that every entry appeared in the summary.
+
+The extension uses Pi's in-memory session index. It does not reread the log, copy messages, or make a model call to create the reference. The agent can search the log selectively if a detail is missing. Sessions without a file get no reference.
+
 For native Pi compactions and older sessions, the extension shortens the file appendix as it sends the summary to the model. It does not rewrite saved transcripts or replace Pi's native summarizer.
 
 ## Benchmarks

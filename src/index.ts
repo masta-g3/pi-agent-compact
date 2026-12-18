@@ -3,6 +3,9 @@ import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "
 import { Type } from "typebox";
 import { mergeFileOps } from "./file-ops.ts";
 import { compactFileAppendix, fileSummary } from "./file-summary.ts";
+import { sourceHistory } from "./source-history.ts";
+
+const SOURCE_BLOCK = /(?:\n\n)?<source-history>\nSession JSONL:[\s\S]*?<\/source-history>/g;
 
 /** Fraction of Pi's auto-compaction point where the agent is asked to compact itself. */
 export const SOFT_RATIO = 0.75;
@@ -72,7 +75,7 @@ export function agentCompaction(event: SessionBeforeCompactEvent, summary: strin
   const modifiedFiles = [...written, ...edited].sort();
   const readFiles = [...read].sort();
   // Replace copied appendices with one current report; retain the full lists in details.
-  const prose = summary.replace(/<(read-files|modified-files|files-summary)>[\s\S]*?<\/\1>/g, "").trim();
+  const prose = summary.replace(SOURCE_BLOCK, "").replace(/<(read-files|modified-files|files-summary)>[\s\S]*?<\/\1>/g, "").trim();
   return {
     summary: [prose, fileSummary(readFiles, modifiedFiles)].filter(Boolean).join("\n\n"),
     firstKeptEntryId: cut ? branchEntries[cut.firstKeptEntryIndex].id : null as unknown as string,
@@ -167,11 +170,12 @@ export default function register(pi: ExtensionAPI): void {
   });
 
   // Native Pi appends paths after session_before_compact. Shorten them on the way to the model.
-  pi.on("context", ({ messages }) => {
+  pi.on("context", ({ messages }, ctx) => {
     const index = messages.findIndex(message => message.role === "compactionSummary");
     const message = messages[index];
     if (message?.role !== "compactionSummary") return;
-    const summary = compactFileAppendix(message.summary);
+    const prose = compactFileAppendix(message.summary.replace(SOURCE_BLOCK, ""));
+    const summary = [prose, sourceHistory(ctx.sessionManager)].filter(Boolean).join("\n\n");
     if (summary !== message.summary) return { messages: messages.with(index, { ...message, summary }) };
   });
 
